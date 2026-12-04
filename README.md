@@ -14,10 +14,14 @@ mkdir -p /mnt/ssd/jellyfin/media/Movies
 mkdir -p /mnt/ssd/jellyfin/media/tv
 mkdir -p /mnt/ssd/jellyfin/media/downloads
 
-# 3. Start the stack
+# 3. Add your Surfshark WireGuard credentials (see "VPN" below)
+cp .env.example .env
+nano .env
+
+# 4. Start the stack
 docker compose up -d
 
-# 4. Fix Seerr permissions
+# 5. Fix Seerr permissions
 sudo chown -R 1000:1000 ~/media-stack/seerr
 sudo chmod -R 755 ~/media-stack/seerr
 docker restart seerr
@@ -36,9 +40,10 @@ See the full guide in [jellyfin-media-stack-guide.md](./jellyfin-media-stack-gui
 | Radarr | Auto manage & download movies | 7878 | `http://YOUR_IP:7878` |
 | Sonarr | Auto manage & download TV shows | 8989 | `http://YOUR_IP:8989` |
 | Prowlarr | Search torrent indexers | 9696 | `http://YOUR_IP:9696` |
-| qBittorrent | Download torrents | 8080 | `http://YOUR_IP:8080` |
+| qBittorrent | Download torrents (through the VPN) | 8080 | `http://YOUR_IP:8080` |
 | Bazarr | Auto download subtitles | 6767 | `http://YOUR_IP:6767` |
 | FlareSolverr | Bypass Cloudflare on indexers | 8191 | No UI |
+| Gluetun | VPN tunnel for qBittorrent | — | No UI |
 
 ---
 
@@ -52,10 +57,36 @@ You -> Seerr -> Radarr/Sonarr -> Prowlarr -> qBittorrent -> Bazarr -> Jellyfin
 2. Radarr (movies) or Sonarr (TV) searches Prowlarr for a torrent
 3. Prowlarr queries your configured indexers (YTS, 1337x, etc.)
 4. FlareSolverr bypasses any Cloudflare protection on indexers
-5. qBittorrent downloads the torrent
+5. qBittorrent downloads the torrent, with all its traffic going through the Gluetun VPN tunnel
 6. Radarr/Sonarr renames and moves the file to your media folder
 7. Bazarr automatically downloads subtitles for the new file
 8. Jellyfin detects the new file and it appears in your library with subtitles
+
+---
+
+## VPN (Gluetun)
+
+qBittorrent has no network of its own: it uses `network_mode: "service:gluetun"`, so every byte it sends goes through Gluetun's WireGuard tunnel to Surfshark. If the tunnel drops, Gluetun's firewall blocks the traffic rather than letting it fall back to your real IP.
+
+1. In your Surfshark account go to **VPN -> Manual Setup -> Desktop or mobile -> WireGuard**, choose **I don't have a key pair**, name it and generate one. Copy the **private key**.
+2. Pick any location and download its config file. Copy the IPv4 value on the `Address` line (e.g. `10.14.0.2/16`).
+3. Put both in `.env` as `WIREGUARD_PRIVATE_KEY` and `WIREGUARD_ADDRESSES`. Optionally change `SERVER_COUNTRIES`.
+4. Start the stack and check the tunnel:
+
+```bash
+# Gluetun should log the VPN's public IP and country once connected
+docker logs gluetun 2>&1 | grep -i "public ip"
+
+# Ask an IP-lookup service from inside the tunnel (qBittorrent shares this exact network).
+# This must NOT be your home IP.
+docker exec gluetun wget -qO- https://ipinfo.io
+```
+
+Notes:
+- The qBittorrent Web UI port (8080) is published on the `gluetun` container, so the browser URL is unchanged.
+- Other containers must use `http://gluetun:8080` for qBittorrent.
+- Port 6881 is no longer published: incoming peer connections can't reach you through the VPN, and Surfshark has no port forwarding. Downloads still work over outgoing connections.
+- Using another provider? Change `VPN_SERVICE_PROVIDER` and the credentials as described in the [Gluetun wiki](https://github.com/qdm12/gluetun-wiki/tree/main/setup/providers).
 
 ---
 
@@ -63,6 +94,8 @@ You -> Seerr -> Radarr/Sonarr -> Prowlarr -> qBittorrent -> Bazarr -> Jellyfin
 ```
 ~/media-stack/
 ├── docker-compose.yml
+├── .env                 <- your VPN credentials (never commit this)
+├── .env.example         <- template for .env
 ├── update-media-stack.sh    <- pulls latest images & restarts the stack
 ├── README.md
 ├── jellyfin-media-stack-guide.md
@@ -97,8 +130,8 @@ When configuring services to talk to each other, always use container names:
 | Seerr -> Jellyfin | `http://jellyfin:8096` |
 | Seerr -> Radarr | `http://radarr:7878` |
 | Seerr -> Sonarr | `http://sonarr:8989` |
-| Radarr -> qBittorrent | `http://qbittorrent:8080` |
-| Sonarr -> qBittorrent | `http://qbittorrent:8080` |
+| Radarr -> qBittorrent | `http://gluetun:8080` |
+| Sonarr -> qBittorrent | `http://gluetun:8080` |
 | Bazarr -> Radarr | `http://radarr:7878` |
 | Bazarr -> Sonarr | `http://sonarr:8989` |
 
@@ -151,6 +184,9 @@ docker ps
 # Get qBittorrent temp password
 docker logs qbittorrent | grep password
 
+# Check the VPN IP qBittorrent is using (must not be your home IP)
+docker exec gluetun wget -qO- https://ipinfo.io
+
 # Check container network
 docker network inspect media-stack_medianet
 ```
@@ -163,12 +199,15 @@ docker network inspect media-stack_medianet
 |---|---|
 | Indexer test times out | DNS blocking — `dns: 8.8.8.8` in compose fixes this |
 | Indexer blocked by Cloudflare | Add `flaresolverr` tag to that indexer in Prowlarr |
-| Containers can't reach each other | All must be on `medianet` network |
+| Containers can't reach each other | All must be on `medianet` network (qBittorrent is reached through `gluetun`) |
 | Seerr 404 sign in error | Use container name `jellyfin` not IP, port in its own field |
 | Seerr permission denied / restart loop | `sudo chown -R 1000:1000 ~/media-stack/seerr` then restart |
 | Radarr shows movies as missing (red) | Normal — check indexers synced and qBittorrent connected |
 | Radarr can't import downloaded file | Ensure `/downloads` is mounted in Radarr volumes |
 | Prowlarr sync button stuck | `docker restart prowlarr` |
+| Radarr/Sonarr can't connect to qBittorrent | Use host `gluetun`, port `8080` — qBittorrent shares Gluetun's network, so `qbittorrent` no longer resolves |
+| qBittorrent unreachable / no internet after Gluetun was restarted or updated | `docker compose up -d --force-recreate qbittorrent` (a plain `docker restart gluetun` leaves qBittorrent attached to the old network) |
+| Gluetun keeps restarting / unhealthy | Check `WIREGUARD_PRIVATE_KEY` and `WIREGUARD_ADDRESSES` in `.env`, then `docker logs gluetun` |
 | qBittorrent password unknown | `docker logs qbittorrent \| grep password` |
 | Container name conflict on recreate | `docker compose down --remove-orphans` first |
 | Bazarr not finding subtitles | Check provider credentials and language profile is set |
@@ -203,7 +242,6 @@ See [jellyfin-media-stack-guide.md](./jellyfin-media-stack-guide.md) for the com
 - Invite users — Add family/friends in Seerr so they can request content
 - Watchlists — Connect Radarr to IMDb or Trakt for fully automatic downloads
 - 4K — Add a second Radarr instance dedicated to 4K with a separate quality profile
-- VPN — Add Gluetun to route qBittorrent through a VPN for privacy
 - TVDB metadata — Enable in Seerr settings for better TV/anime matching with Sonarr
 - DNS Cache — Enable in Seerr network settings for large Jellyfin libraries
 

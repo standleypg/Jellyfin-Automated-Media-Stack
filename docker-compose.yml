@@ -73,12 +73,38 @@ services:
       - medianet
     restart: unless-stopped
 
+  # VPN tunnel for qBittorrent. Credentials live in .env (copy .env.example).
+  # If the VPN drops, Gluetun's kill switch blocks qBittorrent's traffic
+  # instead of letting it leak out over your real IP.
+  gluetun:
+    image: qmcgaw/gluetun:latest
+    container_name: gluetun
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    environment:
+      - VPN_SERVICE_PROVIDER=surfshark
+      - VPN_TYPE=wireguard
+      - WIREGUARD_PRIVATE_KEY=${WIREGUARD_PRIVATE_KEY:?set WIREGUARD_PRIVATE_KEY in .env}
+      - WIREGUARD_ADDRESSES=${WIREGUARD_ADDRESSES:?set WIREGUARD_ADDRESSES in .env}
+      - SERVER_COUNTRIES=${SERVER_COUNTRIES:-Netherlands}
+      - TZ=Asia/Kuala_Lumpur
+    ports:
+      - 8080:8080 # qBittorrent Web UI (published here because qBittorrent shares Gluetun's network)
+    networks:
+      - medianet
+    restart: unless-stopped
+
   qbittorrent:
     image: lscr.io/linuxserver/qbittorrent:latest
     container_name: qbittorrent
-    dns:
-      - 8.8.8.8
-      - 1.1.1.1
+    # All qBittorrent traffic goes through the VPN. Other containers reach it at http://gluetun:8080
+    network_mode: "service:gluetun"
+    depends_on:
+      gluetun:
+        condition: service_healthy
+        restart: true # recreate qBittorrent whenever Gluetun is recreated, or it loses its network
     environment:
       - PUID=1000
       - PGID=1000
@@ -87,12 +113,6 @@ services:
     volumes:
       - ./qbittorrent:/config
       - /mnt/ssd/jellyfin/media/downloads:/downloads
-    ports:
-      - 8080:8080
-      - 6881:6881
-      - 6881:6881/udp
-    networks:
-      - medianet
     restart: unless-stopped
 
   bazarr:
